@@ -17,9 +17,8 @@ class EncoderOnnx(torch.nn.Module):
         self.encoder = encoder
 
     def forward(self, src: torch.Tensor):
-        src_batch = src.unsqueeze(0)
-        encoder_outputs, hidden, cell = self.encoder(src_batch)
-        return encoder_outputs, hidden, cell
+        # src shape: (batch_size, seq_len)
+        return self.encoder(src)
 
 
 class DecoderStepOnnx(torch.nn.Module):
@@ -29,13 +28,13 @@ class DecoderStepOnnx(torch.nn.Module):
 
     def forward(self, decoder_input: torch.Tensor, hidden: torch.Tensor,
                 cell: torch.Tensor, encoder_outputs: torch.Tensor):
-        decoder_input_batch = decoder_input.unsqueeze(0)
-
+        # decoder_input: (batch_size, 1)
+        # hidden, cell: (num_layers, batch_size, hidden_dim)
+        # encoder_outputs: (batch_size, src_seq_len, hidden_dim)
         output, hidden, cell, attention_weights = self.decoder(
-            decoder_input_batch, hidden, cell, encoder_outputs
+            decoder_input, hidden, cell, encoder_outputs
         )
-
-        return output.squeeze(0).squeeze(0), hidden, cell, attention_weights.squeeze(0)
+        return output, hidden, cell, attention_weights
 
 
 class LstmG2pOnnxExporter:
@@ -51,10 +50,11 @@ class LstmG2pOnnxExporter:
         encoder_onnx = EncoderOnnx(self.model.encoder)
         encoder_onnx.eval()
 
+        # 示例输入：batch_size=1, seq_len=动态
         example_word = "hello"
         example_indices = [self.model.char_vocab.get(c, self.config['unk_idx']) for c in example_word]
         example_input = torch.tensor(
-            [self.config['bos_idx']] + example_indices + [self.config['eos_idx']],
+            [[self.config['bos_idx']] + example_indices + [self.config['eos_idx']]],
             dtype=torch.long,
             device=self.device
         )
@@ -66,7 +66,7 @@ class LstmG2pOnnxExporter:
             input_names=["input_ids"],
             output_names=["encoder_outputs", "hidden", "cell"],
             dynamic_axes={
-                "input_ids": {0: "src_seq_len"},
+                "input_ids": {0: "batch_size", 1: "src_seq_len"},
                 "encoder_outputs": {0: "batch_size", 1: "src_seq_len"},
                 "hidden": {1: "batch_size"},
                 "cell": {1: "batch_size"}
@@ -80,12 +80,12 @@ class LstmG2pOnnxExporter:
         decoder_onnx = DecoderStepOnnx(self.model.decoder)
         decoder_onnx.eval()
 
-        seq_len = example_input.size(0)
+        seq_len = example_input.size(1)
         hidden_dim = self.config['model']['hidden_dim']
         num_layers = self.config['model']['num_layers']
 
-        example_decoder_input = torch.tensor([self.config['bos_idx']], dtype=torch.long, device=self.device)
-
+        # 示例输入：batch_size=1
+        example_decoder_input = torch.tensor([[self.config['bos_idx']]], dtype=torch.long, device=self.device)
         example_hidden = torch.randn(num_layers, 1, hidden_dim, device=self.device)
         example_cell = torch.randn(num_layers, 1, hidden_dim, device=self.device)
         example_encoder_outputs = torch.randn(1, seq_len, hidden_dim, device=self.device)
@@ -97,10 +97,10 @@ class LstmG2pOnnxExporter:
             input_names=["decoder_input", "hidden", "cell", "encoder_outputs"],
             output_names=["output", "hidden_new", "cell_new", "attention_weights"],
             dynamic_axes={
-                "decoder_input": {0: "decoder_seq_len"},
-                "encoder_outputs": {1: "src_seq_len"},
-                "output": {0: "vocab_size"},
-                "attention_weights": {0: "src_seq_len"},
+                "decoder_input": {0: "batch_size"},
+                "encoder_outputs": {0: "batch_size", 1: "src_seq_len"},
+                "output": {0: "batch_size"},
+                "attention_weights": {0: "batch_size", 1: "src_seq_len"},
                 "hidden": {1: "batch_size"},
                 "cell": {1: "batch_size"},
                 "hidden_new": {1: "batch_size"},
@@ -112,6 +112,7 @@ class LstmG2pOnnxExporter:
             verbose=False
         )
 
+        # 可选简化与量化
         try:
             for model_name in ["encoder.onnx", "decoder.onnx"]:
                 model_path = str(onnx_dir / model_name)
@@ -133,6 +134,7 @@ class LstmG2pOnnxExporter:
         except Exception as e:
             print(f"Quantization failed: {e}")
 
+        # 保存配置
         with open(onnx_dir / "config.json", 'w', encoding='utf-8') as f:
             config_json = {
                 "$version": "1.0",

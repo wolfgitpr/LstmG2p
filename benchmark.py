@@ -15,7 +15,7 @@ from tools.config_utils import load_yaml
 from tools.dataset import CMUDictDataset
 
 
-class LstmOnnx:
+class BatchLstmOnnx:
     def __init__(self, onnx_model_dir: str):
         encoder_path = os.path.join(onnx_model_dir, "encoder.onnx")
         decoder_path = os.path.join(onnx_model_dir, "decoder.onnx")
@@ -41,54 +41,94 @@ class LstmOnnx:
         self.EOS_IDX = self.phoneme_vocab['<eos>']
         self.max_len = 48
 
-    def preprocess_word(self, word: str):
-        word = word.lower().strip()
-        word_indices = [self.char_vocab.get(c, self.UNK_IDX) for c in word]
-        return [self.BOS_IDX] + word_indices + [self.EOS_IDX]
+    def preprocess_batch(self, words: List[str]) -> np.ndarray:
+        """将单词列表转换为填充后的输入张量 (batch_size, max_seq_len)"""
+        sequences = []
+        for w in words:
+            w = w.lower().strip()
+            indices = [self.char_vocab.get(c, self.UNK_IDX) for c in w]
+            seq = [self.BOS_IDX] + indices + [self.EOS_IDX]
+            sequences.append(seq)
+        # 填充到相同长度
+        max_len = max(len(s) for s in sequences)
+        padded = np.full((len(words), max_len), self.PAD_IDX, dtype=np.int64)
+        for i, s in enumerate(sequences):
+            padded[i, :len(s)] = s
+        return padded
 
-    def decode_phonemes(self, indices: List[int]):
-        phonemes = []
-        for idx in indices:
-            if idx not in [self.BOS_IDX, self.EOS_IDX, self.PAD_IDX, self.UNK_IDX]:
-                if idx in self.idx_to_phone:
-                    phonemes.append(self.idx_to_phone[idx])
-        return phonemes
+    def decode_batch(self, batch_ids: List[List[int]]) -> List[List[str]]:
+        """将 token ids 转换为音素列表"""
+        result = []
+        for ids in batch_ids:
+            phonemes = []
+            for idx in ids:
+                if idx not in [self.BOS_IDX, self.EOS_IDX, self.PAD_IDX, self.UNK_IDX]:
+                    if idx in self.idx_to_phone:
+                        phonemes.append(self.idx_to_phone[idx])
+            result.append(phonemes)
+        return result
 
-    def predict(self, word: str):
-        input_ids = self.preprocess_word(word)
-        input_tensor = np.array(input_ids, dtype=np.int64)
+    def predict_batch(self, words: List[str]) -> List[List[str]]:
+        batch_size = len(words)
+        if batch_size == 0:
+            return []
 
+        src = self.preprocess_batch(words)  # (batch_size, src_len)
+
+        # 编码器推理
         encoder_outputs, hidden, cell = self.encoder_session.run(
-            None, {"input_ids": input_tensor}
+            None, {"input_ids": src}
         )
 
-        decoder_input = np.array([self.BOS_IDX], dtype=np.int64)
-        phoneme_ids = []
+        # 解码器初始化
+        decoder_input = np.full((batch_size, 1), self.BOS_IDX, dtype=np.int64)
+        finished = np.zeros(batch_size, dtype=bool)
+        all_predictions = [[] for _ in range(batch_size)]
 
-        for _ in range(self.max_len):
+        # 循环生成
+        for step in range(self.max_len):
+            if finished.all():
+                break
+
+            active = ~finished
+            if not np.any(active):
+                break
+
+            active_indices = np.where(active)[0]
+            active_decoder_input = decoder_input[active_indices]
+            active_hidden = hidden[:, active_indices, :]
+            active_cell = cell[:, active_indices, :]
+            active_encoder_outputs = encoder_outputs[active_indices]
+
             outputs = self.decoder_session.run(
                 None,
                 {
-                    "decoder_input": decoder_input,
-                    "hidden": hidden,
-                    "cell": cell,
-                    "encoder_outputs": encoder_outputs
+                    "decoder_input": active_decoder_input,
+                    "hidden": active_hidden,
+                    "cell": active_cell,
+                    "encoder_outputs": active_encoder_outputs
                 }
             )
+            output, hidden_new, cell_new, _ = outputs
+            pred_ids = np.argmax(output.squeeze(1), axis=-1)  # (active_batch,)
 
-            output, hidden, cell, attention_weights = outputs
+            # 更新状态
+            decoder_input[active_indices] = pred_ids.reshape(-1, 1)
+            hidden[:, active_indices, :] = hidden_new
+            cell[:, active_indices, :] = cell_new
 
-            predicted_id = np.argmax(output, axis=-1)
+            # 记录预测并检查结束
+            for i, idx in zip(active_indices, pred_ids):
+                if not finished[i]:
+                    if idx == self.EOS_IDX:
+                        finished[i] = True
+                    else:
+                        all_predictions[i].append(int(idx))
 
-            if predicted_id == self.EOS_IDX:
+            if finished.all():
                 break
 
-            phoneme_ids.append(int(predicted_id))
-
-            decoder_input = np.array([predicted_id], dtype=np.int64)
-
-        phonemes = self.decode_phonemes(phoneme_ids)
-        return phonemes
+        return self.decode_batch(all_predictions)
 
 
 class OpuOnnx:
@@ -179,16 +219,14 @@ class PyTorchModel:
 
 
 class Benchmark:
-    def __init__(self, lstm_onnx_path=None, opu_onnx_path=None, ckpt_path=None, beam_size=5):
-        model_dir = None
-
-        self.lstm_onnx = LstmOnnx(lstm_onnx_path)
-        self.opu_onnx = OpuOnnx(opu_onnx_path)
-
-        if not model_dir:
+    def __init__(self, batch_lstm_onnx_path=None, opu_onnx_path=None, ckpt_path=None, beam_size=5):
+        self.lstm_onnx_batch = BatchLstmOnnx(batch_lstm_onnx_path) if batch_lstm_onnx_path else None  # 批量 ONNX
+        self.opu_onnx = OpuOnnx(opu_onnx_path) if opu_onnx_path else None
+        self.pytorch_model = None
+        if ckpt_path:
             model_dir = os.path.dirname(ckpt_path)
             self.config_path = os.path.join(model_dir, "config.yaml")
-        self.pytorch_model = PyTorchModel(ckpt_path, self.config_path, beam_size)
+            self.pytorch_model = PyTorchModel(ckpt_path, self.config_path, beam_size)
 
     def load_benchmark_data(self, sample_size: int = 1000):
         dataset = CMUDictDataset(load_yaml(self.config_path))
@@ -235,7 +273,7 @@ class Benchmark:
         return phone_accuracy, seq_accuracy
 
     def evaluate_model(self, model_type: str, benchmark_data: List[Tuple[str, List[str]]]):
-        if model_type == "lstm" and not self.lstm_onnx:
+        if model_type == "lstm_batch" and not self.lstm_onnx_batch:
             raise ValueError("LSTM ONNX model not loaded")
         if model_type == "opu" and not self.opu_onnx:
             raise ValueError("OPU ONNX model not loaded")
@@ -286,14 +324,61 @@ class Benchmark:
             'results': results
         }
 
+    def evaluate_model_batch(self, benchmark_data: List[Tuple[str, List[str]]]) -> Dict:
+        if not self.lstm_onnx_batch:
+            raise ValueError("Batch ONNX model not loaded")
+
+        total_phone_acc = 0.0
+        total_seq_acc = 0.0
+        inference_times = []
+        results = []
+
+        batch_size = 20
+        batches = [benchmark_data[i:i + batch_size] for i in range(0, len(benchmark_data), batch_size)]
+
+        for batch in tqdm(batches, desc="Evaluating Batch ONNX"):
+            words = [item[0] for item in batch]
+            target_phones_list = [item[1] for item in batch]
+
+            start_time = time.time()
+            predicted_batch = self.lstm_onnx_batch.predict_batch(words)
+            inference_time = time.time() - start_time
+            inference_times.append(inference_time)
+
+            for word, target, predicted in zip(words, target_phones_list, predicted_batch):
+                phone_acc, seq_acc = self.calculate_metrics(predicted, target)
+                total_phone_acc += phone_acc
+                total_seq_acc += seq_acc
+                results.append({
+                    'word': word,
+                    'target': target,
+                    'predicted': predicted,
+                    'phone_accuracy': phone_acc,
+                    'sequence_accuracy': seq_acc,
+                    'inference_time': inference_time / len(batch)  # 平均每样本时间
+                })
+
+        avg_phone_acc = total_phone_acc / len(results)
+        avg_seq_acc = total_seq_acc / len(results)
+        avg_inference_time = np.mean(inference_times) / batch_size  # 平均每样本时间
+
+        return {
+            'model_type': 'lstm_batch',
+            'avg_phone_accuracy': avg_phone_acc,
+            'avg_sequence_accuracy': avg_seq_acc,
+            'avg_inference_time': avg_inference_time,
+            'total_samples': len(results),
+            'results': results
+        }
+
     def run_benchmark(self, sample_size: int = 1000) -> Dict[str, Any]:
         print("Starting benchmark...")
         benchmark_data = self.load_benchmark_data(sample_size)
         results = {}
 
-        if self.lstm_onnx:
-            print("\nEvaluating LSTM ONNX model...")
-            results['lstm'] = self.evaluate_model("lstm", benchmark_data)
+        if self.lstm_onnx_batch:
+            print("\nEvaluating LSTM ONNX model (batch inference)...")
+            results['lstm_batch'] = self.evaluate_model_batch(benchmark_data)
 
         if self.opu_onnx:
             print("\nEvaluating OPU ONNX model...")
@@ -314,7 +399,9 @@ class Benchmark:
 
         for model_type, result in results.items():
             if model_type == "lstm":
-                model_name = "LSTM ONNX"
+                model_name = "LSTM ONNX (single)"
+            elif model_type == "lstm_batch":
+                model_name = "LSTM ONNX (batch)"
             elif model_type == "opu":
                 model_name = "OPU ONNX"
             else:
@@ -353,7 +440,7 @@ if __name__ == "__main__":
     SAMPLE_SIZE = 1000
 
     benchmark = Benchmark(
-        lstm_onnx_path="lstm_g2p_en/",
+        batch_lstm_onnx_path="lstm_g2p_en_batch/",
         opu_onnx_path="g2p-arpabet/g2p.onnx",
         ckpt_path="ckpt/LSTM_G2P/best-step=15120-val_seq_acc=0.69333.ckpt",
         beam_size=1
